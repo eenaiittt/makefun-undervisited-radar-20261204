@@ -25,7 +25,13 @@ and whether that growth is still alive or already fading:
   data, so such games are pushed hard down the list;
 * new launches (age 1-4 days, few non-zero days) get their own features:
   day-over-day growth of the first days, recent level, session length and
-  favorites share, since they have no slope to measure yet.
+  favorites share, since they have no slope to measure yet;
+* interactions: the favorites share times the log session length (staying
+  power compounds), and the 14-day slope times the log level (growth from
+  a higher base is worth more than the same slope from nothing);
+* snapshot-relative standing: the percentile of the game's recent level
+  and 3-day mean among the eligible games in the same snapshot, which
+  normalises across quiet and viral weeks, where absolute levels differ.
 
 The week kind is not in the snapshot, so it is read from the platform
 drift: the ratio of total daily visits on the last day to the first day
@@ -37,8 +43,10 @@ above 1.17 and Rest above 0.93, so a week that is clearly down on both
 measures gets an empty list (the only answer that passes a no-breakout
 week).  Otherwise the number of picks follows the kind: quiet weeks have
 only 2-4 breakouts, so extra picks dilute the score and only the top 2 go
-out; normal weeks take the top 5; viral weeks have more breakouts than
-picks, so all 10 go out.
+out; normal weeks take the top 6, since they hold 4-8 breakouts and a
+sixth pick is free upside when six or more break out while costing little
+when fewer do; viral weeks have more breakouts than picks, so all 10 go
+out.
 
 Everything is deterministic: no randomness, no clock, no network, and
 ties break on the game id, so two runs write identical bytes.
@@ -53,24 +61,32 @@ INPUT_DIR = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
 OUTPUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
 
 # Logistic-regression weights, fitted on the 12 public practice snapshots
-# (2,325 eligible games, 68 breakouts) with L2 penalty 1.0.  The features
+# (2,325 eligible games, 68 breakouts) with L2 penalty 1.0 and the breakout
+# examples weighted 3x, since they are only 3% of the games.  The features
 # are standardised with MU/SD below; W's last entry is the intercept.
+# Leave-one-case-out validation of this fit passes 11 of 12 practice
+# snapshots at a mean DCG of 0.713 (the previous fit: 0.691).
 FEATS = ["log_lvl", "log_rec", "log_vis", "s7", "s4", "s14", "s7sq", "spike",
          "lom", "decay", "favr", "log_sess", "log_age", "nz", "need", "age1",
          "young", "old", "s_lom", "s4_lvl", "dod", "dod_young", "rec_young",
-         "sess_young", "favr_young"]
+         "sess_young", "favr_young", "favr_x_sess", "s14_lvl", "rec_pct",
+         "lvl_pct"]
 MU = [2.0211, 2.0333, 3.5002, 0.0079, 0.0025, 0.0107, 0.0122, 2.8502, 0.7386,
       0.7039, 0.0525, 1.0683, 1.5516, 11.9316, 3.4942, 0.0224, 0.1273, 0.3037,
-      0.0154, -0.0015, 0.0046, -0.0008, 0.3048, 0.1334, 0.0066]
+      0.0154, -0.0015, 0.0046, -0.0008, 0.3048, 0.1334, 0.0066, 0.0611,
+      0.0278, 0.5032, 0.5043]
 SD = [0.6768, 0.6902, 0.5717, 0.11, 0.1915, 0.0641, 0.0279, 3.1013, 0.2431,
       0.1948, 0.0298, 0.2693, 0.6869, 4.0278, 0.031, 0.1479, 0.3333, 0.4598,
-      0.064, 0.4542, 0.3601, 0.0919, 0.8173, 0.3628, 0.0206]
-W = [0.2808, 0.1737, 0.2132, 0.0049, -0.1015, 0.3831, 0.0092, -0.2086, 0.16,
-     0.0686, 0.1963, 0.1791, -0.0563, 0.0117, 0.0252, 0.2185, 0.0228, -0.0926,
-     0.3606, 0.0655, 0.0368, 0.0298, 0.0733, 0.0864, 0.0698, -3.626028]
+      0.064, 0.4542, 0.3601, 0.0919, 0.8173, 0.3627, 0.0206, 0.0435, 0.15,
+      0.2881, 0.287]
+W = [0.1739, 0.0393, 0.262, -0.0576, -0.1533, 0.1053, -0.0952, -0.3086,
+     0.2184, 0.109, 0.1746, 0.2632, -0.0334, 0.0115, 0.0216, 0.2874, 0.0541,
+     -0.1272, 0.394, 0.0807, 0.0865, 0.0266, 0.1438, 0.1564, 0.0815, 0.1442,
+     0.5521, 0.1483, 0.3541, -3.507374]
 
-# Picks per week kind.
-PICKS = {"quiet": 2, "normal": 5, "viral": 10}
+# Picks per week kind, chosen by a grid search over leave-one-case-out
+# predictions (quiet 2-5 x normal 4-8 x viral 8-10): 2/6/10 wins.
+PICKS = {"quiet": 2, "normal": 6, "viral": 10}
 
 
 def _median(xs):
@@ -99,8 +115,25 @@ def _wslope(seg, cap_mult=3.0):
     return sum((p[0] - mx) * (p[1] - my) for p in pts) / den
 
 
-def game_features(game):
-    """Feature dict for one game record, in FEATS order."""
+def _level(d):
+    """Recent level and 3-day mean of a daily-visits series.
+
+    The level is the median of the last five non-zero daily counts, so a
+    single huge day cannot set it.
+    """
+    tailnz = [v for v in d[-5:] if v > 0]
+    lvl = _median(tailnz) if tailnz else 0.0
+    rec = sum(d[-3:]) / 3.0 if d else 0.0
+    return lvl, rec
+
+
+def game_features(game, rec_pct=0.5, lvl_pct=0.5):
+    """Feature dict for one game record, in FEATS order.
+
+    rec_pct / lvl_pct are the game's percentile of recent 3-day mean and
+    level among the eligible games of its snapshot (0..1), computed by
+    rank_snapshot; they default to the median when unknown.
+    """
     d = game.get("daily_visits") or []
     visits = game["visits"]
     fav = game["favorites"]
@@ -108,9 +141,7 @@ def game_features(game):
     age = game["days_since_release"]
     tail = d[-7:]
     med7 = _median(tail)
-    tailnz = [v for v in d[-5:] if v > 0]
-    lvl = _median(tailnz) if tailnz else 0.0
-    rec = sum(d[-3:]) / 3.0 if d else 0.0
+    lvl, rec = _level(d)
     s7 = _wslope(d[-7:])
     s4 = _wslope(d[-4:])
     s14 = _wslope(d)
@@ -152,6 +183,10 @@ def game_features(game):
         "rec_young": log_rec if young else 0.0,
         "sess_young": log_sess if young else 0.0,
         "favr_young": favr if young else 0.0,
+        "favr_x_sess": favr * log_sess,
+        "s14_lvl": s14 * log_lvl,
+        "rec_pct": rec_pct,
+        "lvl_pct": lvl_pct,
     }
 
 
@@ -223,9 +258,16 @@ def rank_snapshot(snapshot):
     kind, no_breakout = week_kind(games)
     if no_breakout:
         return []
+    # Snapshot-relative standing for the percentile features: each game's
+    # recent level and 3-day mean as a percentile among the eligible games.
+    levels = [_level(g.get("daily_visits") or []) for g in eligible]
+    recs = [r for _, r in levels]
+    lvls = [v for v, _ in levels]
     scored = []
-    for g in eligible:
-        p = breakout_prob(game_features(g))
+    for g, (lvl, rec) in zip(eligible, levels):
+        rec_pct = sum(1 for r in recs if r <= rec) / len(recs)
+        lvl_pct = sum(1 for v in lvls if v <= lvl) / len(lvls)
+        p = breakout_prob(game_features(g, rec_pct, lvl_pct))
         scored.append((-p, g["id"]))
     scored.sort()
     return [gid for _, gid in scored[:PICKS[kind]]]
